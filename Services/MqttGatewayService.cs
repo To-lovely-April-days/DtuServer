@@ -410,9 +410,21 @@ namespace MaxChemical.DtuServer.Services
             // 网关可能只报变化的字段(reportMode=change),所以要合并而不是整体替换。
             // 每次生成一份新字典再整体换上去,读端永远看到完整且一致的快照,不用加锁。
             var merged = new Dictionary<string, JsonNode?>(st.Values, StringComparer.Ordinal);
+            long newestPointTime = 0;
             if (root["data"] is JsonObject data)
                 foreach (var kv in data)
-                    merged[kv.Key] = kv.Value?.DeepClone();
+                {
+                    // 两种测点写法都认:
+                    //   扁平:  "bathTempPv": 78.5
+                    //   带时间: "bathTempPv": { "value": 78.5, "time": 1793085195000 }
+                    // 统一存成标量 —— 面板、/api 和 APP 参考实现都按标量取值。
+                    if (kv.Value is JsonObject point && point.ContainsKey("value"))
+                    {
+                        merged[kv.Key] = point["value"]?.DeepClone();
+                        if (Devices.ModelSpec.Num(point["time"]) is { } pt && pt > newestPointTime) newestPointTime = (long)pt;
+                    }
+                    else merged[kv.Key] = kv.Value?.DeepClone();
+                }
             else
                 // 没有 data 层就没有测点可取。设备会变在线但面板一片空白,
                 // 不提示的话很难想到是 payload 结构不对(常见于把告警的 JSON 发到了 data 通道)。
@@ -426,6 +438,7 @@ namespace MaxChemical.DtuServer.Services
             st.Online = true;
             if (Devices.ModelSpec.Str(root["productKey"]) is { Length: > 0 } pk) st.ProductKey = pk;
             if (Devices.ModelSpec.Num(root["timestamp"]) is { } ts) st.LastTimestamp = (long)ts;
+            else if (newestPointTime > 0) st.LastTimestamp = newestPointTime;   // 没有整包时间戳就用测点里最新的
             if (merged.TryGetValue("firmwareVersion", out var fw)) st.FirmwareVersion = Devices.ModelSpec.Str(fw);
 
             if (!wasOnline) Raise(DeviceOnlineChanged, deviceId, true);
@@ -458,13 +471,41 @@ namespace MaxChemical.DtuServer.Services
             var st = _states.GetOrAdd(deviceId, id => new MqttDeviceState { DeviceId = id });
             st.LastSeenUtc = DateTime.UtcNow;
 
-            var commandId = Devices.ModelSpec.Str(root["commandId"]);
+            // 两种回执写法都认:
+            //   扁平: { "commandId": "...", "result": 0, "message": "..." }
+            //   嵌套: { "params": { "commandId": "...", "command": "...",
+            //                       "result": { "response": "0", "desc": "success" } }, ... }
+            var inner = root["params"] as JsonObject;
+            var commandId = Devices.ModelSpec.Str(root["commandId"]) ?? Devices.ModelSpec.Str(inner?["commandId"]);
             if (string.IsNullOrWhiteSpace(commandId)) return;
-            if (!_pending.TryRemove(commandId, out var tcs)) return;   // 超时后到的回执,丢掉
+            if (!_pending.TryRemove(commandId, out var tcs)) return;   // 超时后到的回执(或别的客户端发的指令的回执),丢掉
 
-            int result = (int)(Devices.ModelSpec.Num(root["result"]) ?? 0);
-            var message = Devices.ModelSpec.Str(root["message"]) ?? "";
+            var (result, message) = ParseReplyResult(root, inner);
             tcs.TrySetResult(new MqttCommandResult(result == 0, result, message, commandId));
+        }
+
+        /// <summary>
+        /// 从回执里取结果码和说明。0 = 成功。
+        /// 结果可能在最外层或 params 里;可能是数字,也可能是 { response, desc } 对象(response 常是字符串 "0"/"1")。
+        /// 有结果但读不成数字时按失败算 —— 宁可误报失败,也不能把没执行成功的指令报成成功。
+        /// </summary>
+        internal static (int Result, string Message) ParseReplyResult(JsonObject root, JsonObject? inner)
+        {
+            var node = root["result"] ?? inner?["result"];
+            var message = Devices.ModelSpec.Str(root["message"]) ?? Devices.ModelSpec.Str(inner?["message"]) ?? "";
+
+            if (node is JsonObject ro)
+            {
+                var code = ro["response"] ?? ro["code"] ?? ro["result"];
+                if (message.Length == 0)
+                    message = Devices.ModelSpec.Str(ro["desc"]) ?? Devices.ModelSpec.Str(ro["message"]) ?? "";
+                node = code;
+                if (node is null) return (-1, message.Length > 0 ? message : "回执里没有结果码");
+            }
+
+            if (node is null) return (0, message);                       // 老格式:不带 result 视为成功
+            if (Devices.ModelSpec.Num(node) is { } n) return ((int)n, message);
+            return (-1, message.Length > 0 ? message : "回执结果码无法识别");
         }
 
         private async Task HandleAlarmAsync(string deviceId, string payload)
@@ -476,13 +517,16 @@ namespace MaxChemical.DtuServer.Services
             st.LastSeenUtc = DateTime.UtcNow;
             st.Online = true;
 
+            var ap = root["params"] as JsonObject;
             var alarm = new DeviceAlarm
             {
                 DeviceCode = deviceId,
-                Event = Devices.ModelSpec.Str(root["event"]) ?? "",
-                Level = Devices.ModelSpec.Str(root["level"]) ?? "alert",
+                // event/level/timestamp 可能在最外层,也可能嵌在 params 里,两种都认
+                Event = Devices.ModelSpec.Str(root["event"]) ?? Devices.ModelSpec.Str(ap?["event"]) ?? "",
+                Level = Devices.ModelSpec.Str(root["level"]) ?? Devices.ModelSpec.Str(ap?["level"]) ?? "alert",
                 ParamsJson = (root["params"] ?? new JsonObject()).ToJsonString(Devices.ModelSpec.WriteOptions),
-                Timestamp = (long)(Devices.ModelSpec.Num(root["timestamp"]) ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                Timestamp = (long)(Devices.ModelSpec.Num(root["timestamp"]) ?? Devices.ModelSpec.Num(ap?["timestamp"])
+                                   ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
             };
 
             _logger.LogInformation("MQTT 告警 {Device} {Event} ({Level})", deviceId, alarm.Event, alarm.Level);
@@ -577,6 +621,7 @@ namespace MaxChemical.DtuServer.Services
                 var payload = new JsonObject
                 {
                     ["commandId"] = commandId,
+                    ["msgId"] = Guid.NewGuid().ToString("N"),   // 部分网关固件按 msgId 去重/回显,带上无害
                     ["deviceId"] = deviceId,
                     ["command"] = command,
                     ["params"] = parameters?.DeepClone() ?? new JsonObject(),
