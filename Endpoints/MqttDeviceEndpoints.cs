@@ -102,8 +102,9 @@ namespace MaxChemical.DtuServer.Endpoints
                 return Results.Ok(new { dev.Id, dev.Code, dev.Name, dev.ProductKey });
             });
 
-            // 编辑:名称/物模型/图片。标识码不可改(设备侧已经烧进去了)
-            g.MapPut("/mqtt-devices/{id}", async (string id, HttpContext ctx, AppDbContext db) =>
+            // 编辑:名称/物模型/图片/标识码。
+            // 标识码可改 —— 建完才发现和网关实际自报的号对不上是常事,删了重建会丢授权和告警记录。
+            g.MapPut("/mqtt-devices/{id}", async (string id, HttpContext ctx, AppDbContext db, MqttGatewayService mqtt) =>
             {
                 var dev = await db.Devices.FindAsync(id);
                 if (dev is null) return Results.NotFound();
@@ -124,11 +125,39 @@ namespace MaxChemical.DtuServer.Endpoints
                 }
                 dev.Name = name;
 
+                // 表单没带 code(老前端)或没变 → 不动标识码
+                var newCode = form["code"].ToString().Trim();
+                var oldCode = dev.Code;
+                bool codeChanged = newCode.Length > 0 && !string.Equals(newCode, oldCode, StringComparison.Ordinal);
+                if (codeChanged)
+                {
+                    if (!AdminEndpoints.DeviceCodePattern.IsMatch(newCode))
+                        return Results.BadRequest(new { error = "设备标识码只能用字母、数字、下划线、短横线,长度 2-64" });
+                    if (await db.Devices.AnyAsync(d => d.Id != dev.Id && (d.Code == newCode || d.DtuSerial == newCode)))
+                        return Results.BadRequest(new { error = $"设备标识码 “{newCode}” 已被占用" });
+                }
+
                 var err = await ApplyImageAsync(form, dev);
                 if (err is not null) return Results.BadRequest(new { error = err });
 
-                await db.SaveChangesAsync();
-                return Results.Ok(new { dev.Id, dev.Code, dev.Name, dev.ProductKey });
+                if (codeChanged)
+                {
+                    // 设备行和它的告警记录要么一起改、要么都不改,否则历史告警会挂在一个不存在的码上
+                    await using var tx = await db.Database.BeginTransactionAsync();
+                    dev.Code = newCode;
+                    dev.DtuSerial = newCode;   // MQTT 设备的 DtuSerial 只是占位,创建时就等于标识码,保持一致
+                    await db.SaveChangesAsync();
+                    await db.DeviceAlarms.Where(a => a.DeviceCode == oldCode)
+                        .ExecuteUpdateAsync(s => s.SetProperty(a => a.DeviceCode, newCode));
+                    await tx.CommitAsync();
+
+                    // 旧码立刻失效(不再显示在线、不再收消息),新码立刻生效,不用等白名单 30 秒过期
+                    mqtt.ForgetDevice(oldCode);
+                    mqtt.InvalidateKnownDevices();
+                }
+                else await db.SaveChangesAsync();
+
+                return Results.Ok(new { dev.Id, dev.Code, dev.Name, dev.ProductKey, codeChanged });
             });
 
             // 平台 MQTT 链路诊断。topics 给编辑器用:物模型里的 Topic 模板跟平台订阅的不一致就提示。

@@ -89,13 +89,14 @@
         <div class="field" style="margin-bottom:8px" id="dCodeField">
           <div class="lbl-row">
             <label for="dCode">设备标识码</label>
-            <label class="gchk"><input type="checkbox" id="dAuto" checked /> 自动生成</label>
+            <label class="gchk" id="dAutoWrap"><input type="checkbox" id="dAuto" checked /> 自动生成</label>
           </div>
           <input id="dCode" placeholder="自动生成" disabled />
         </div>
         <p class="hint">标识码就是 MQTT Topic 里的 <span class="mono">{deviceId}</span>。网关序列号出厂写死（如
           <span class="mono">00110</span>）时取消「自动生成」按实际号填，否则平台订阅的 Topic 和网关发的对不上。
-          创建后网关用 <span class="mono">/api/config/device/{标识码}</span> 拉完整配置。</p>
+          创建后网关用 <span class="mono">/api/config/device/{标识码}</span> 拉完整配置。
+          填错了也不要紧，之后点「编辑」可以改。</p>
         <div class="err" id="dErr" style="margin-top:10px"></div>
       </div>
       <div class="modal-foot">
@@ -145,7 +146,7 @@ Shell.mount('gateways');
 const esc=Shell.esc, ago=Shell.ago;
 function hide(id){$(id).style.display='none';} function show(id){$(id).style.display='flex';}
 
-let MODELS=[], LIST=[], term='', curDeviceId=null, editId=null;
+let MODELS=[], LIST=[], term='', curDeviceId=null, editId=null, editCode='';
 
 async function loadModels(){
   const r=await Shell.guard(await fetch('/admin/models'));
@@ -213,8 +214,8 @@ $('btnAdd').onclick=()=>{
   editId=null; $('devTitle').textContent='添加网关设备';
   $('dName').value=''; $('dImg').value=''; $('dErr').textContent='';
   $('dModel').selectedIndex=0; $('dModel').disabled=false;
+  $('dAutoWrap').style.display='';
   $('dAuto').checked=true; syncAutoCode();
-  $('dCodeField').style.display='';          // 标识码只能在新建时定，编辑时藏起来
   show('devMask');
 };
 $('rows').addEventListener('click', async (e)=>{
@@ -229,7 +230,11 @@ $('rows').addEventListener('click', async (e)=>{
   } else if(b.dataset.edit){ const d=LIST.find(x=>x.id===b.dataset.edit); if(!d)return;
     editId=d.id; $('devTitle').textContent='编辑设备';
     $('dName').value=d.name; $('dModel').value=d.productKey||''; $('dImg').value=''; $('dErr').textContent='';
-    $('dCodeField').style.display='none';    // 标识码设备侧已经烧进去了，不给改
+    // 编辑时标识码可以改：没有「自动生成」这一说，直接显示当前值
+    editCode=d.code;
+    $('dAutoWrap').style.display='none';
+    $('dAuto').checked=false;
+    $('dCode').disabled=false; $('dCode').placeholder='如 00110'; $('dCode').value=d.code;
     show('devMask');
   } else if(b.dataset.grant){ const [id,nm]=b.dataset.grant.split('|');
     curDeviceId=id; $('grantTitle').textContent='授权 · '+nm; await loadUsers(); await loadGrants(); show('grantMask');
@@ -250,6 +255,18 @@ $('dGo').onclick=async()=>{
     if(!c){err.textContent='请填写设备标识码，或勾选「自动生成」';return;}
     if(!CODE_RE.test(c)){err.textContent='标识码只能用字母、数字、下划线、短横线，长度 2-64';return;}
     fd.append('code',c);
+  }
+  if(editId){
+    const c=$('dCode').value.trim();
+    if(!c){err.textContent='设备标识码不能为空';return;}
+    if(!CODE_RE.test(c)){err.textContent='标识码只能用字母、数字、下划线、短横线，长度 2-64';return;}
+    if(c!==editCode){
+      if(!confirm('确定把设备标识码从\n  '+editCode+'\n改成\n  '+c+' ？\n\n'
+        +'· 平台会改为收发新标识码对应的 MQTT Topic，网关自报的号必须和它一致\n'
+        +'· 已经打印或发出去的旧二维码会失效\n'
+        +'· 授权和告警记录会保留'))return;
+      fd.append('code',c);
+    }
   }
 
   const r=editId
