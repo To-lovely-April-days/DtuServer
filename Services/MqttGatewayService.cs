@@ -399,6 +399,16 @@ namespace MaxChemical.DtuServer.Services
         /// </summary>
         public void InvalidateKnownDevices() => _knownLoadedUtc = DateTime.MinValue;
 
+        /// <summary>
+        /// 丢掉某个标识码在内存里的状态(最新测点、在线标记)。
+        /// 设备改了标识码之后调:旧码已经不对应任何设备,留着会让它继续显示在线直到超时。
+        /// </summary>
+        public void ForgetDevice(string deviceId)
+        {
+            if (_states.TryRemove(deviceId, out var st) && st.Online)
+                Raise(DeviceOnlineChanged, deviceId, false);
+        }
+
         private void HandleData(string deviceId, string payload)
         {
             var root = JsonNode.Parse(payload) as JsonObject;
