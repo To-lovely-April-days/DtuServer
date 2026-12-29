@@ -411,7 +411,8 @@ namespace MaxChemical.DtuServer.Services
             // 每次生成一份新字典再整体换上去,读端永远看到完整且一致的快照,不用加锁。
             var merged = new Dictionary<string, JsonNode?>(st.Values, StringComparer.Ordinal);
             long newestPointTime = 0;
-            if (root["data"] is JsonObject data)
+            // 测点所在的那一层,两种都认:"data"(平台规范) 和 "params"(现场网关固件实际发的)
+            if ((root["data"] ?? root["params"]) is JsonObject data)
                 foreach (var kv in data)
                 {
                     // 两种测点写法都认:
@@ -428,8 +429,9 @@ namespace MaxChemical.DtuServer.Services
             else
                 // 没有 data 层就没有测点可取。设备会变在线但面板一片空白,
                 // 不提示的话很难想到是 payload 结构不对(常见于把告警的 JSON 发到了 data 通道)。
-                _logger.LogWarning("MQTT 设备 {Device} 的数据消息里没有 data 字段,收不到任何测点。" +
-                    "数据上报的 payload 形如 {{\"deviceId\":\"...\",\"timestamp\":...,\"data\":{{...测点...}}}}", deviceId);
+                _logger.LogWarning("MQTT 设备 {Device} 的数据消息里没有 data / params 字段,收不到任何测点。" +
+                    "数据上报的 payload 形如 {{\"deviceId\":\"...\",\"timestamp\":...,\"data\":{{...测点...}}}},实际收到: {Payload}",
+                    deviceId, payload.Length > 300 ? payload.Substring(0, 300) + "…" : payload);
 
             var now = DateTime.UtcNow;
             st.Values = merged;
